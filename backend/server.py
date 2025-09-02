@@ -95,27 +95,23 @@ async def send_chat_message(input: ChatMessageCreate):
         except Exception as e:
             logging.error(f"N8N webhook error: {str(e)}")
             ai_response = f"Thanks for your message: '{input.message}'. I'm having some technical difficulties connecting to my AI brain right now. Please check your n8n workflow setup and try again!"
+        
+        # Save AI response to database
+        ai_message = ChatMessage(
+            session_id=input.session_id,
+            message=ai_response,
+            is_user=False,
+            response=ai_response
+        )
+        await db.chat_messages.insert_one(ai_message.dict())
+        
+        return ChatResponse(
+            id=user_message.id,
+            message=input.message,
+            response=ai_response,
+            timestamp=user_message.timestamp
+        )
             
-            # Save AI response to database
-            ai_message = ChatMessage(
-                session_id=input.session_id,
-                message=ai_response,
-                is_user=False,
-                response=ai_response
-            )
-            await db.chat_messages.insert_one(ai_message.dict())
-            
-            return ChatResponse(
-                id=user_message.id,
-                message=input.message,
-                response=ai_response,
-                timestamp=user_message.timestamp
-            )
-            
-    except httpx.TimeoutException:
-        raise HTTPException(status_code=408, detail="Request to AI service timed out")
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(status_code=502, detail=f"AI service error: {e.response.status_code}")
     except Exception as e:
         logging.error(f"Error in send_chat_message: {str(e)}")
         raise HTTPException(status_code=500, detail="Internal server error")
