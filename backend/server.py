@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -6,10 +6,10 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field
-from typing import List
+from typing import List, Optional
 import uuid
 from datetime import datetime
-
+import httpx
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -20,13 +20,30 @@ client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
 # Create the main app without a prefix
-app = FastAPI()
+app = FastAPI(title="AI Chat Assistant API")
 
 # Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
 
-
 # Define Models
+class ChatMessage(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    session_id: str
+    message: str
+    is_user: bool
+    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    response: Optional[str] = None
+
+class ChatMessageCreate(BaseModel):
+    session_id: str
+    message: str
+
+class ChatResponse(BaseModel):
+    id: str
+    message: str
+    response: str
+    timestamp: datetime
+
 class StatusCheck(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     client_name: str
@@ -35,10 +52,85 @@ class StatusCheck(BaseModel):
 class StatusCheckCreate(BaseModel):
     client_name: str
 
-# Add your routes to the router instead of directly to app
+# N8N Configuration
+N8N_WEBHOOK_URL = "https://n8n-latest-e2fy.onrender.com/webhook-test/debe5eb2-84e0-4197-ac4b-2bde89764f23"
+
+# Chat endpoints
+@api_router.post("/chat/send", response_model=ChatResponse)
+async def send_chat_message(input: ChatMessageCreate):
+    try:
+        # Save user message to database
+        user_message = ChatMessage(
+            session_id=input.session_id,
+            message=input.message,
+            is_user=True
+        )
+        await db.chat_messages.insert_one(user_message.dict())
+        
+        # Send message to n8n webhook
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            n8n_payload = {
+                "message": input.message,
+                "session_id": input.session_id,
+                "timestamp": datetime.utcnow().isoformat()
+            }
+            
+            response = await client.post(N8N_WEBHOOK_URL, json=n8n_payload)
+            response.raise_for_status()
+            
+            # Parse n8n response
+            n8n_data = response.json()
+            ai_response = n8n_data.get('response', n8n_data.get('message', 'I received your message.'))
+            
+            # Save AI response to database
+            ai_message = ChatMessage(
+                session_id=input.session_id,
+                message=ai_response,
+                is_user=False,
+                response=ai_response
+            )
+            await db.chat_messages.insert_one(ai_message.dict())
+            
+            return ChatResponse(
+                id=user_message.id,
+                message=input.message,
+                response=ai_response,
+                timestamp=user_message.timestamp
+            )
+            
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=408, detail="Request to AI service timed out")
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(status_code=502, detail=f"AI service error: {e.response.status_code}")
+    except Exception as e:
+        logging.error(f"Error in send_chat_message: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+@api_router.get("/chat/history/{session_id}", response_model=List[ChatMessage])
+async def get_chat_history(session_id: str, limit: int = 50):
+    try:
+        messages = await db.chat_messages.find(
+            {"session_id": session_id}
+        ).sort("timestamp", 1).limit(limit).to_list(limit)
+        
+        return [ChatMessage(**message) for message in messages]
+    except Exception as e:
+        logging.error(f"Error in get_chat_history: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+@api_router.delete("/chat/history/{session_id}")
+async def clear_chat_history(session_id: str):
+    try:
+        result = await db.chat_messages.delete_many({"session_id": session_id})
+        return {"deleted_count": result.deleted_count}
+    except Exception as e:
+        logging.error(f"Error in clear_chat_history: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+# Existing routes
 @api_router.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"message": "AI Chat Assistant API is running"}
 
 @api_router.post("/status", response_model=StatusCheck)
 async def create_status_check(input: StatusCheckCreate):
