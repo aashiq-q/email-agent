@@ -68,19 +68,33 @@ async def send_chat_message(input: ChatMessageCreate):
         await db.chat_messages.insert_one(user_message.dict())
         
         # Send message to n8n webhook
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            n8n_payload = {
-                "message": input.message,
-                "session_id": input.session_id,
-                "timestamp": datetime.utcnow().isoformat()
-            }
-            
-            response = await client.post(N8N_WEBHOOK_URL, json=n8n_payload)
-            response.raise_for_status()
-            
-            # Parse n8n response
-            n8n_data = response.json()
-            ai_response = n8n_data.get('response', n8n_data.get('message', 'I received your message.'))
+        ai_response = "I received your message, but I'm not sure how to respond right now."
+        
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                n8n_payload = {
+                    "message": input.message,
+                    "session_id": input.session_id,
+                    "timestamp": datetime.utcnow().isoformat()
+                }
+                
+                response = await client.post(N8N_WEBHOOK_URL, json=n8n_payload)
+                
+                if response.status_code == 200:
+                    # Parse n8n response
+                    n8n_data = response.json()
+                    ai_response = n8n_data.get('response', n8n_data.get('message', ai_response))
+                elif response.status_code == 404:
+                    # N8N webhook not registered/active
+                    ai_response = f"Hello! I see you sent: '{input.message}'. My AI brain (n8n workflow) is currently sleeping 😴. Please activate your n8n workflow first by clicking 'Execute workflow' in your n8n canvas, then try again!"
+                else:
+                    ai_response = f"I received your message '{input.message}' but encountered a technical issue (HTTP {response.status_code}). Please try again or check your n8n workflow."
+                    
+        except httpx.TimeoutException:
+            ai_response = f"I see you sent: '{input.message}'. I'm thinking really hard about this, but my response is taking too long. My n8n workflow might be busy - please try again!"
+        except Exception as e:
+            logging.error(f"N8N webhook error: {str(e)}")
+            ai_response = f"Thanks for your message: '{input.message}'. I'm having some technical difficulties connecting to my AI brain right now. Please check your n8n workflow setup and try again!"
             
             # Save AI response to database
             ai_message = ChatMessage(
